@@ -1345,21 +1345,21 @@ int Codec_OSAL_SetControls_EncParams_Hevc(
         ExynosVideoEncHevcParam *pHevcParam = &pEncParam->codec.hevc;
 
         /* common parameters but id is depends on codec */
-        ext_ctrl[8].id = V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP;
+        ext_ctrl[8].id = V4L2_CID_MPEG_MFC_HEVC_I_FRAME_QP;
         ext_ctrl[8].value = pCommonParam->FrameQp;
-        ext_ctrl[9].id =  V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP;
+        ext_ctrl[9].id =  V4L2_CID_MPEG_MFC_HEVC_P_FRAME_QP;
         ext_ctrl[9].value = pCommonParam->FrameQp_P;
-        ext_ctrl[10].id =  V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP;  /* I frame */
+        ext_ctrl[10].id =  V4L2_CID_MPEG_MFC_HEVC_MAX_QP;  /* I frame */
         ext_ctrl[10].value = GET_HEVC_QP_VALUE(pCommonParam->QpRange.QpMax_I,
                                             pCtx->videoCtx.instInfo.HwVersion);
-        ext_ctrl[11].id = V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP;
+        ext_ctrl[11].id = V4L2_CID_MPEG_MFC_HEVC_MIN_QP;
         ext_ctrl[11].value = GET_HEVC_QP_VALUE(pCommonParam->QpRange.QpMin_I,
                                             pCtx->videoCtx.instInfo.HwVersion);
         ext_ctrl[12].id = V4L2_CID_MPEG_MFC51_VIDEO_RC_REACTION_COEFF;
         ext_ctrl[12].value = pCommonParam->CBRPeriodRf;
 
         /* HEVC specific parameters */
-        ext_ctrl[13].id =  V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP;
+        ext_ctrl[13].id =  V4L2_CID_MPEG_MFC_HEVC_B_FRAME_QP;
         ext_ctrl[13].value = pHevcParam->FrameQp_B;
         ext_ctrl[14].id = V4L2_CID_MPEG_MFC90_VIDEO_HEVC_RC_FRAME_RATE;
         ext_ctrl[14].value = pHevcParam->FrameRate;
@@ -1380,10 +1380,10 @@ int Codec_OSAL_SetControls_EncParams_Hevc(
             break;
         }
 
-        ext_ctrl[16].id = V4L2_CID_MPEG_VIDEO_HEVC_PROFILE;
+        ext_ctrl[16].id = V4L2_CID_MPEG_MFC_HEVC_PROFILE;
         ext_ctrl[16].value = pHevcParam->ProfileIDC;
 
-        ext_ctrl[17].id = V4L2_CID_MPEG_VIDEO_HEVC_LEVEL;
+        ext_ctrl[17].id = V4L2_CID_MPEG_MFC_HEVC_LEVEL;
         ext_ctrl[17].value = pHevcParam->LevelIDC;
 
         ext_ctrl[18].id = V4L2_CID_MPEG_MFC90_VIDEO_HEVC_TIER_FLAG;
@@ -1931,8 +1931,8 @@ int Codec_OSAL_SetControls_QPRange(
         break;
     case VIDEO_CODING_HEVC:
     {
-        cids[0][0] = V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP;
-        cids[0][1] = V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP;
+        cids[0][0] = V4L2_CID_MPEG_MFC_HEVC_MIN_QP;
+        cids[0][1] = V4L2_CID_MPEG_MFC_HEVC_MAX_QP;
 
         values[0][0] = GET_HEVC_QP_VALUE(pQpRange->QpMin_I,
                                         pCtx->videoCtx.instInfo.HwVersion);
