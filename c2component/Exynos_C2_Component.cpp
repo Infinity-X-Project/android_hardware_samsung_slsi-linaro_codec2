@@ -272,6 +272,15 @@ c2_status_t ExynosC2Component::queue_nb(std::list<std::unique_ptr<C2Work>> * con
         return C2_BAD_STATE;
     }
 
+    if (!items || !mThreadPool) {
+        return C2_BAD_VALUE;
+    }
+    for (const auto &item : *items) {
+        if (!item || (!item->worklets.empty() && !item->worklets.front())) {
+            return C2_BAD_VALUE;
+        }
+    }
+
     int cnt = (!items->empty())? items->size():0;
 
     {
@@ -405,28 +414,9 @@ c2_status_t ExynosC2Component::drain_nb(drain_mode_t drainMode) {
         return C2_BAD_STATE;
     }
 
-    auto element = wrapShared<WorkQueueElement>(drainMode);
-
-    {
-        ExynosMutex<ExynosQueue<std::shared_ptr<WorkQueueElement>>>::LockObj workQ(mWorkQueue);
-
-        workQ->enqueue(element);
-    }
-
-    auto shThreadPool = mThreadPool;
-
-    if (shThreadPool.get() == nullptr) {
-        /* obj is released */
-        ExynosLogT("[%s] obj is released", __FUNCTION__);
-        return C2_CORRUPTED;
-    }
-
-    shThreadPool->toss(std::string("ExynosC2Component::doQueue"),
-                                  weak_pointer_bind(false, &ExynosC2Component::doQueue, weak_from_this()));
-
-    shThreadPool->incNextSession();
-
-    return C2_OK;
+    // The filter chain has no standalone drain completion path. Advancing
+    // the session here would leave all subsequent work permanently queued.
+    return C2_OMITTED;
 }
 
 c2_status_t ExynosC2Component::start() {
@@ -684,11 +674,7 @@ bool ExynosC2Component::filterWorkDone(std::unique_ptr<ExynosFilter::FilterWork>
                     return false;
                 };
 
-    shThreadPool->tossToCurSession(std::string("ExynosC2Component::doFilterWorkDone"), std::move(func));
-
-    /* TODO : ret value handling */
-
-    return true;
+    return shThreadPool->tossToCurSession(std::string("ExynosC2Component::doFilterWorkDone"), std::move(func));
 }
 
 bool ExynosC2Component::setCallback(std::shared_ptr<ExynosC2FilterManager> filterManager,
@@ -829,6 +815,13 @@ bool ExynosC2Component::queueFilterWork(
 
     ExynosLogD("[%s] input timestamp: %lld", "doQueue", workElement->mC2Work->input.ordinal.timestamp);
 
+    /* send an filter work to filter component */
+    if (!shFilter->queueWork(std::move(work))) {
+        ExynosLogE("[%s] filter rejected input work", __FUNCTION__);
+        workElement->mC2Work->result = C2_CORRUPTED;
+        return false;
+    }
+
     if (mUseCustomOrdinal) {
         if ((!(workElement->mC2Work->input.flags & C2FrameData::FLAG_END_OF_STREAM)) ||
             ((!(buffer->getFlags() & ExynosBuffer::REPLICA)) &&
@@ -836,9 +829,6 @@ bool ExynosC2Component::queueFilterWork(
             mOrdinal.addTimestamp(workElement->mC2Work->input.ordinal.timestamp);
         }
     }
-
-    /* send an filter work to filter component */
-    shFilter->queueWork(std::move(work));
 
     ExynosLogD("[%s] queueWork: c2buffer: %p, exynos buffer: %p", "doQueue",
                 (workElement->mC2Work->input.buffers.empty())? nullptr:workElement->mC2Work->input.buffers[0].get(), buffer.get());
@@ -1107,6 +1097,13 @@ bool ExynosC2Component::doQueue() {
         }
 
         if (!onQueue(element)) {
+            onWorkDone(element);
+            // Preserve the existing empty, non-EOS work convention.
+            if (element->mC2Work->result == C2_OK &&
+                (!element->mC2Work->input.buffers.empty() ||
+                 (element->mC2Work->input.flags & C2FrameData::FLAG_END_OF_STREAM))) {
+                element->mC2Work->result = C2_CORRUPTED;
+            }
             std::shared_ptr<C2Component::Listener> listener = mCallbackListener;
 
             if (listener.get() != nullptr) {

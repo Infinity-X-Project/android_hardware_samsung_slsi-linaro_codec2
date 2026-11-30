@@ -228,7 +228,7 @@ public:
     inline uint64_t getCurSession() {
         if ((mIsSessionMode) &&
             (mSessionNumber.get() != nullptr)) {
-            mSessionNumber->getCur();
+            return mSessionNumber->getCur();
         }
 
         return 0;

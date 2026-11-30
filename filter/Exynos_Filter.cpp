@@ -93,13 +93,8 @@ bool ExynosFilterBase::queueWork(std::unique_ptr<FilterWork> work) {
     /* wrap to shared_ptr from unique_ptr */
     auto shWork = wrapShared<std::unique_ptr<FilterWork>>(std::move(work));
 
-    shThreadPool->toss(std::string("ExynosFilter::doQueueWork"),
-                                  weak_pointer_bind(false, &ExynosFilterBase::doQueueWork, weak_from_this(), shWork));
-
-    /* TODO : ret value handling */
-    /* mDoResult.emplace_back(std::move(ret)); */
-
-    return true;
+    return shThreadPool->toss(std::string("ExynosFilter::doQueueWork"),
+                             weak_pointer_bind(false, &ExynosFilterBase::doQueueWork, weak_from_this(), shWork));
 }
 
 bool ExynosFilterBase::start() {
