@@ -51,128 +51,81 @@ public:
     }
 
     inline ExynosThreadPool(bool useSession = false, size_t num = 1, std::string name = "ExynosThreadPool") : ExynosLog(name + "-ThreadPool"),
-                                                                                     mExit(false),
-                                                                                     mIsSessionMode(useSession) {
+            mState(std::make_shared<WorkerState>(useSession)) {
         mbLogOff = LOG_ONOFF;
-
-        ExynosLogFunctionTrace();
-
-        mSessionNumber = std::make_shared<SessionNumber>();
-
-        for (size_t i = 0; i < num; i++) {
-            /* create a thread */
-            mThreads.emplace_back(
-                [this]() {
-                    while (!this->mExit) {
-                        std::shared_ptr<TASK_PACKAGE> task = nullptr;
-                        {
-                            std::unique_lock<std::mutex> lock(this->mTaskMutex);
-
-                            auto condfunc = [this]()->bool {
-                                                bool ret = true;
-
-                                                /* wait for getting a task */
-                                                if ((!this->mExit) &&
-                                                    (this->mTasks.empty())) {
-                                                    ret = false;
-                                                }
-
-                                                return ret;
-                                            };
-
-                            this->mTaskCondition.wait(lock, std::move(condfunc));
-
-                            if ((this->mExit) &&
-                                (this->mTasks.empty())) {
-                                break;
-                            }
-
-                            /* get a task */
-                            if (mIsSessionMode) {
-                                for (auto it = this->mTasks.begin(); it != this->mTasks.end(); it++) {
-                                    if ((*it)->mSession == this->mSessionNumber->getCur()) {
-                                        task = std::move(*it);
-                                        this->mTasks.erase(it);
-                                        break;
-                                    }
-                                }
-                            } else {
-                                task = std::move(this->mTasks.front());
-                                this->mTasks.pop_front();
-                            }
+        auto state = mState;
+        for (size_t i = 0; i < num; ++i) {
+            mThreads.emplace_back([state]() {
+                std::unique_lock<std::mutex> lock(state->mutex);
+                for (;;) {
+                    auto next = state->tasks.end();
+                    state->condition.wait(lock, [&]() {
+                        if (state->exit)
+                            return true;
+                        next = state->tasks.begin();
+                        if (state->sessionMode) {
+                            const auto current = state->session->getCur();
+                            while (next != state->tasks.end() && (*next)->mSession != current)
+                                ++next;
                         }
-
-                        /* run a task */
-                        if (task.get() != nullptr) {
-                            ExynosLogV("[%s] run a task :: name(%s)", __FUNCTION__, (task->mName->size() > 0)? task->mName->c_str():"unnamed");
-
-                            std::function<void(bool)> fn = std::move(task->mFn);
-                            fn(false);  /* run */
-                        }
-                        std::this_thread::yield();
+                        return next != state->tasks.end();
+                    });
+                    if (state->exit)
+                        break;
+                    auto task = std::move(*next);
+                    state->tasks.erase(next);
+                    lock.unlock();
+                    {
+                        auto fn = std::move(task->mFn);
+                        fn(false);
                     }
-                });
+                    /* The task and its notification may release the last pool owner. */
+                    task.reset();
+                    lock.lock();
+                }
+            });
         }
     }
 
     inline ~ExynosThreadPool() {
-        ExynosLogFunctionTrace();
-
         stop();
-        mThreads.clear();
-        mSessionNumber.reset();
     }
 
     inline void flush() {
-        ExynosLogFunctionTrace();
-
-        std::lock_guard<std::mutex> lock(mCancelMutex);
+        auto state = mState;
+        std::list<std::shared_ptr<TASK_PACKAGE>> discarded;
         {
-            std::unique_lock<std::mutex> lock(mTaskMutex);
-
-            /* remove all piled elements */
-            while (!mTasks.empty()) {
-                auto task = std::move(this->mTasks.front());
-                mTasks.pop_front();
-
-                if (task.get() != nullptr) {
-                    ExynosLogT("[%s] discard a task :: name(%s)", __FUNCTION__, (task->mName->size() > 0)? task->mName->c_str():"unnamed");
-
-                    std::function<void(bool)> fn = std::move(task->mFn);
-                    fn(true);  /* discard */
-                }
-            }
+            std::lock_guard<std::mutex> lock(state->mutex);
+            discarded.swap(state->tasks);
         }
+        cancelTasks(discarded);
     }
 
     inline void stop() {
-        ExynosLogFunctionTrace();
-
+        auto state = mState;
+        std::list<std::shared_ptr<TASK_PACKAGE>> discarded;
+        std::vector<std::thread> threads;
+        bool worker = false;
         {
-            std::unique_lock<std::mutex> lock(mTaskMutex);
-            mExit = true;
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->exit = true;
+            discarded.swap(state->tasks);
+            for (const auto &thread : mThreads)
+                worker |= thread.get_id() == std::this_thread::get_id();
+            threads.swap(mThreads);
         }
-
-        /* awake all threads */
-        mTaskCondition.notify_all();
-
-        if (mThreads.size() <= 0) {
-            /* obj is already released */
-            return;
+        state->condition.notify_all();
+        cancelTasks(discarded);
+        for (auto &thread : threads) {
+            if (!thread.joinable())
+                continue;
+            /* A worker must never wait on other tasks which may wait on it.
+             * Detached workers retain WorkerState until they return. */
+            if (worker)
+                thread.detach();
+            else
+                thread.join();
         }
-
-        /* wait for thread termination */
-        for (std::thread &thread : mThreads) {
-            if (thread.get_id() != std::this_thread::get_id()) {  /* prevent a deadlock from resource release on shared ptr */
-                if (thread.joinable() == true) {
-                    thread.join();
-                }
-
-                mThreads.erase(mThreads.begin());
-            }
-        }
-
-        flush();
     }
 
     template<class F, class... Args>
@@ -212,33 +165,31 @@ public:
     bool tossToCurSession(std::string name, F &&f, Args&&... args);
 
     inline void incNextSession() {
-        if ((mIsSessionMode) &&
-            (mSessionNumber.get() != nullptr)) {
-            mSessionNumber->incNext();
-        }
+        std::lock_guard<std::mutex> lock(mState->mutex);
+        if (mState->sessionMode)
+            mState->session->incNext();
     }
 
     inline void incCurSession() {
-        if ((mIsSessionMode) &&
-            (mSessionNumber.get() != nullptr)) {
-            mSessionNumber->incCur();
+        {
+            std::lock_guard<std::mutex> lock(mState->mutex);
+            if (mState->sessionMode)
+                mState->session->incCur();
         }
+        mState->condition.notify_all();
     }
 
     inline uint64_t getCurSession() {
-        if ((mIsSessionMode) &&
-            (mSessionNumber.get() != nullptr)) {
-            return mSessionNumber->getCur();
-        }
-
-        return 0;
+        return mState->sessionMode ? mState->session->getCur() : 0;
     }
 
     inline void clearSession() {
-        if ((mIsSessionMode) &&
-            (mSessionNumber.get() != nullptr)) {
-            mSessionNumber->clear();
+        {
+            std::lock_guard<std::mutex> lock(mState->mutex);
+            if (mState->sessionMode)
+                mState->session->clear();
         }
+        mState->condition.notify_all();
     }
 
     void setObjName(std::string name) {
@@ -281,26 +232,27 @@ private:
     }
 
     bool pushTaskPackge(std::shared_ptr<TASK_PACKAGE> deliverTask, uint64_t session) {
-        std::lock_guard<std::mutex> lock(mCancelMutex);
-
-        /* push a task to list */
+        auto state = mState;
         {
-            std::unique_lock<std::mutex> lock(mTaskMutex);
-
-            if (mIsSessionMode) {
-                deliverTask->mSession = session;
-            }
-
-            if (!mExit) {
-                mTasks.push_back(std::move(deliverTask));
-            } else {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->exit)
                 return false;
+            if (state->sessionMode)
+                deliverTask->mSession = session;
+            state->tasks.push_back(std::move(deliverTask));
+        }
+        state->condition.notify_one();
+        return true;
+    }
+
+    static void cancelTasks(std::list<std::shared_ptr<TASK_PACKAGE>> &tasks) {
+        for (auto &task : tasks) {
+            if (task) {
+                auto fn = std::move(task->mFn);
+                fn(true);
             }
         }
-
-        mTaskCondition.notify_one();
-
-        return true;
+        tasks.clear();
     }
 
     class SessionNumber {
@@ -358,17 +310,18 @@ private:
     bool tossToSession(uint64_t session, std::string name, F &&f,
                                     std::function<void()> notify, Args&&... args);
 
-    bool mExit;
+    struct WorkerState {
+        explicit WorkerState(bool mode) : sessionMode(mode) {}
+        bool exit = false;
+        const bool sessionMode;
+        std::mutex mutex;
+        std::condition_variable condition;
+        std::list<std::shared_ptr<TASK_PACKAGE>> tasks;
+        std::shared_ptr<SessionNumber> session = std::make_shared<SessionNumber>();
+    };
+
+    const std::shared_ptr<WorkerState> mState;
     std::vector<std::thread> mThreads;
-
-    std::mutex mTaskMutex;
-    std::condition_variable mTaskCondition;
-    std::list<std::shared_ptr<TASK_PACKAGE>> mTasks;
-
-    bool mIsSessionMode;
-    std::shared_ptr<SessionNumber> mSessionNumber = nullptr;
-
-    std::mutex mCancelMutex;
 };
 
 template<class F, class... Args>
@@ -389,12 +342,12 @@ template<class F, class... Args>
 decltype(auto) ExynosThreadPool::post(std::string name, F &&f, Args&&... args) {
     std::function<void()> notify = nullptr;
 
-    return postToSession(mSessionNumber->getNext(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
+    return postToSession(mState->session->getNext(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
 }
 
 template<class F, class... Args>
 decltype(auto) ExynosThreadPool::post(std::string name, F &&f, std::function<void()> notify, Args&&... args) {
-    return postToSession(mSessionNumber->getNext(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
+    return postToSession(mState->session->getNext(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
 }
 
 template<class F, class... Args>
@@ -402,14 +355,14 @@ decltype(auto) ExynosThreadPool::postToCurSession(F &&f, Args&&... args) {
     std::string name = "unnamed";
     std::function<void()> notify = nullptr;
 
-    return postToSession(mSessionNumber->getCur(), name, std::forward<F>(f), std::forward<Args>(args)...);
+    return postToSession(mState->session->getCur(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
 }
 
 template<class F, class... Args>
 decltype(auto) ExynosThreadPool::postToCurSession(std::string name, F &&f, Args&&... args) {
     std::function<void()> notify = nullptr;
 
-    return postToSession(mSessionNumber->getCur(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
+    return postToSession(mState->session->getCur(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
 }
 
 template<class F, class... Args>
@@ -430,12 +383,12 @@ template<class F, class... Args>
 bool ExynosThreadPool::toss(std::string name, F &&f, Args&&... args) {
     std::function<void()> notify = nullptr;
 
-    return tossToSession(mSessionNumber->getNext(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
+    return tossToSession(mState->session->getNext(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
 }
 
 template<class F, class... Args>
 bool ExynosThreadPool::toss(std::string name, F &&f, std::function<void()> notify, Args&&... args) {
-    return tossToSession(mSessionNumber->getNext(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
+    return tossToSession(mState->session->getNext(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
 }
 
 template<class F, class... Args>
@@ -443,14 +396,14 @@ bool ExynosThreadPool::tossToCurSession(F &&f, Args&&... args) {
     std::string name = "unnamed";
     std::function<void()> notify = nullptr;
 
-    return tossToSession(mSessionNumber->getCur(), name, std::forward<F>(f), std::forward<Args>(args)...);
+    return tossToSession(mState->session->getCur(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
 }
 
 template<class F, class... Args>
 bool ExynosThreadPool::tossToCurSession(std::string name, F &&f, Args&&... args) {
     std::function<void()> notify = nullptr;
 
-    return tossToSession(mSessionNumber->getCur(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
+    return tossToSession(mState->session->getCur(), name, std::forward<F>(f), std::move(notify), std::forward<Args>(args)...);
 }
 
 template<class F, class... Args>
@@ -478,7 +431,7 @@ decltype(auto) ExynosThreadPool::postToSession(
                                if (bCancel)  /* discard this work */
                                    return __type_of_return(0);
 
-                                return std::apply([f = std::forward<F>(f)](auto&& ... args) mutable -> decltype(auto) {
+                                return std::apply([&f](auto&& ... args) mutable -> decltype(auto) {
                                                         return f(args ...);  /* run */
                                                     }, std::move(args));
                         });
@@ -533,7 +486,7 @@ bool ExynosThreadPool::tossToSession(
                                if (bCancel)  /* discard this work */
                                    return __type_of_return(0);
 
-                                return std::apply([f = std::forward<F>(f)](auto&& ... args) mutable -> decltype(auto) {
+                                return std::apply([&f](auto&& ... args) mutable -> decltype(auto) {
                                                         return f(args ...);  /* run */
                                                     }, std::move(args));
                         });
