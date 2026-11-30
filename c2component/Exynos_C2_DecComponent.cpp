@@ -945,7 +945,7 @@ bool InputBufferFlowControl::addPendingInput(
             return true;
         });
 
-    workElement->mTag = mTag++ % std::numeric_limits<unsigned int>::max();
+    workElement->mTag = mTag++;
 
     buffer->setMark(workElement->mTag);
     buffer->setDestroyNotify(relfunc);
@@ -1071,18 +1071,13 @@ bool InputBufferFlowControl::setConsumedPendingInput(std::weak_ptr<ExynosC2Compo
             auto shPendingInputWork = (*it).mWorkElement.lock();
             auto shWork = workElement.lock();
 
-            if ((shPendingInputWork.get() != nullptr) &&
-                (shPendingInputWork->mC2Work.get() != nullptr) &&
-                (shWork.get() != nullptr) &&
-                (shWork->mC2Work.get() != nullptr)) {
-                /* find a pending input which has same c2work */
-                if (shPendingInputWork->mC2Work.get() == shWork->mC2Work.get()) {
-                    (*it).mIsConsumed = true;
-                    StaticExynosLog(Level::Essential, "InputBufferFlowControl",
-                                    "[%s] c2work(%p)'s inputs are consumed, tag :%d", __FUNCTION__,
-                                    shWork->mC2Work.get(), shWork->mTag);
-                    return true;
-                }
+            // The completion path can move mC2Work out of an element.
+            // Compare the stable element identity without reading that pointer.
+            if (shWork && shPendingInputWork == shWork) {
+                (*it).mIsConsumed = true;
+                StaticExynosLog(Level::Essential, "InputBufferFlowControl",
+                                "[%s] pending input(%p) consumed", __FUNCTION__, shWork.get());
+                return true;
             }
 
             ++it;

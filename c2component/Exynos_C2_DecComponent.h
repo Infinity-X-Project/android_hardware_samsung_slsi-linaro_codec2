@@ -87,7 +87,7 @@ public:
 
     void startInputBufferFlowControl() {
         mMaxInputCount = SMOOTHNESS_FACTOR;
-        mTag = 0;
+        // Keep tags unique across stop/start on the same component.
     }
 
 protected:
