@@ -222,10 +222,11 @@ bool ExynosFilterBase::flush() {
             auto err = shThreadPool->post(std::string("ExynosFilter::doFlushDone"), std::move(func));
 
             /* wait for getting a result */
-            ret = WaitGetResultFromFuture(err, false);
-            if (ret == false) {
+            const bool barrierOk = WaitGetResultFromFuture(err, false);
+            if (!barrierOk) {
                 ExynosLogE("[%s] doFlushDone() is timed out", __FUNCTION__);
             }
+            ret = ret && barrierOk;
         }
 
         forceExitDone();

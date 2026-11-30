@@ -390,11 +390,13 @@ c2_status_t ExynosC2Component::flush_sm(
             }
         };
 
-    shThreadPool->toss(std::string("ExynosC2Component::doFlush"),
-                                  weak_pointer_bind(false, &ExynosC2Component::doFlush, weak_from_this()),
-                                  std::move(notifyfunc));
-
-    /* TODO : ret value handling */
+    // The task package notification balances mPendingFlushCount even if
+    // enqueue fails or a newer flush cancels this task.
+    if (!shThreadPool->toss(std::string("ExynosC2Component::doFlush"),
+                            weak_pointer_bind(false, &ExynosC2Component::doFlush, weak_from_this()),
+                            std::move(notifyfunc))) {
+        return C2_CORRUPTED;
+    }
 
     return C2_OK;
 }
@@ -1003,7 +1005,9 @@ c2_status_t ExynosC2Component::onFlush() {
         return C2_NOT_FOUND;
     }
 
-    shFilter->flush();
+    if (!shFilter->flush()) {
+        ret = C2_CORRUPTED;
+    }
 
     return ret;
 }
