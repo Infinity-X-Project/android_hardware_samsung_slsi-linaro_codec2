@@ -1320,7 +1320,8 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
                 ExynosLogD("[%s] fd(-1), ptr(%p), index(%d)", __FUNCTION__, outBuffer.get(), work->inputIndex);
             }
 
-            onUpdateC2Work(c2work, inBuffer, outBuffer);
+            const bool finalOutput = std::next(it) == work->buffers.end();
+            onUpdateC2Work(c2work, inBuffer, outBuffer, finalOutput);
 
             if (c2work->result != C2_OK) {
                 if (outBuffer) {
@@ -1335,12 +1336,21 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
             }
 
             /* send cloned C2Work with an output buffer */
-            if (std::next(it, 1) != work->buffers.end() && !c2work->worklets.empty()) {
-                auto worklet = c2work->worklets.begin();
-
-                if (!(*worklet)->output.buffers.empty()) {
-                    sendC2Work(cloneC2Work(c2work));
+            if (!finalOutput && !c2work->worklets.empty()) {
+                auto &output = c2work->worklets.front()->output;
+                if (!output.buffers.empty()) {
+                    auto incomplete = cloneC2Work(c2work);
+                    auto &partial = incomplete->worklets.front()->output;
+                    partial.ordinal = output.ordinal;
+                    partial.flags = static_cast<C2FrameData::flags_t>(
+                        (output.flags & ~C2FrameData::FLAG_END_OF_STREAM) |
+                        C2FrameData::FLAG_INCOMPLETE);
+                    partial.configUpdate.swap(output.configUpdate);
+                    sendC2Work(std::move(incomplete));
                 }
+                // Each callback exposes one worklet. Keep any config-only
+                // update on the first worklet until it can be delivered.
+                c2work->workletsProcessed = 0;
             }
 
             if (outBuffer) {
@@ -1349,6 +1359,10 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
         }
     } else {
         onUpdateC2Work(c2work, inBuffer);
+    }
+
+    if (c2work->result == C2_OK && c2work->workletsProcessed == 0) {
+        onUpdateC2Work(c2work, inBuffer, nullptr, true);
     }
 
     if (work->isDrain) {

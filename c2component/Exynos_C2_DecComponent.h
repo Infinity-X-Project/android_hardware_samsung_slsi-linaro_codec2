@@ -142,7 +142,8 @@ protected:
     void onWorkDone(std::shared_ptr<WorkQueueElement> workElement) override;
     void onUpdateC2Work(std::unique_ptr<C2Work> &c2work,
                         std::shared_ptr<ExynosBuffer> inBuffer = nullptr,
-                        std::shared_ptr<ExynosBuffer> outBuffer = nullptr) override;
+                        std::shared_ptr<ExynosBuffer> outBuffer = nullptr,
+                        bool finalOutput = true) override;
     virtual void onUpdateC2Config(std::shared_ptr<C2Buffer> c2buffer, std::shared_ptr<ExynosBuffer> buffer,
                                   std::vector<std::unique_ptr<C2Param>> &inConfig,
                                   std::vector<std::unique_ptr<C2Param>> &outConfig);

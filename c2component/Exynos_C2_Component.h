@@ -176,7 +176,8 @@ protected:
     virtual void onWorkDone(std::shared_ptr<WorkQueueElement> workElement);
     virtual void onUpdateC2Work(std::unique_ptr<C2Work> &c2work,
                                 std::shared_ptr<ExynosBuffer> inBuffer = nullptr,
-                                std::shared_ptr<ExynosBuffer> outBuffer = nullptr) = 0;
+                                std::shared_ptr<ExynosBuffer> outBuffer = nullptr,
+                        bool finalOutput = true) = 0;
 
     virtual void setBlockPool() = 0;
     virtual std::optional<std::shared_ptr<ExynosBuffer>> getExynosBuffer(C2FrameData &input) = 0;

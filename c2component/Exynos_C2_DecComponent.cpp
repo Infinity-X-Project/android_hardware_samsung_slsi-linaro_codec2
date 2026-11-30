@@ -461,7 +461,8 @@ void ExynosC2DecComponent::onWorkDone(std::shared_ptr<WorkQueueElement> workElem
 void ExynosC2DecComponent::onUpdateC2Work(
     std::unique_ptr<C2Work>         &c2work,
     std::shared_ptr<ExynosBuffer>    inBuffer,
-    std::shared_ptr<ExynosBuffer>    outBuffer) {
+    std::shared_ptr<ExynosBuffer>    outBuffer,
+    bool                            finalOutput) {
     ExynosLogFunctionTrace();
 
     /* exynosbuffer to c2buffer */
@@ -487,8 +488,8 @@ void ExynosC2DecComponent::onUpdateC2Work(
     }
 
     /* TODO : flags handling */
-    if ((c2work->input.flags & C2FrameData::FLAG_END_OF_STREAM) ||
-        (mHasSavedEOS)) {
+    if (finalOutput && ((c2work->input.flags & C2FrameData::FLAG_END_OF_STREAM) ||
+                        mHasSavedEOS)) {
         if ((outBuffer.get() != nullptr) &&
             (outBuffer->mImageInfo.eFrameInfo & FrameInfo::Bframe)) {
             ExynosLogD("[%s] keep EOS flag", __FUNCTION__);
