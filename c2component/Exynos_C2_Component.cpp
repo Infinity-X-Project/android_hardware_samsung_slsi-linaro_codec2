@@ -285,6 +285,11 @@ c2_status_t ExynosC2Component::queue_nb(std::list<std::unique_ptr<C2Work>> * con
 
     {
         ExynosMutex<ExynosQueue<std::shared_ptr<WorkQueueElement>>>::LockObj workQ(mWorkQueue);
+        // Schedule while holding the queue lock, before transferring ownership.
+        // The worker cannot dequeue until this transaction finishes.
+        if (!inputProcessTrigger(cnt)) {
+            return C2_CORRUPTED;
+        }
         /* items can have a lot of C2Works */
         while (!items->empty()) {
             /* get a C2Work */
@@ -296,10 +301,6 @@ c2_status_t ExynosC2Component::queue_nb(std::list<std::unique_ptr<C2Work>> * con
             ExynosLogV("[%s] c2work count: %d", __FUNCTION__, ++mC2WorkCount);
         }
     }
-
-    inputProcessTrigger(cnt);
-
-    /* TODO : ret value handling */
 
     return C2_OK;
 }
@@ -1052,22 +1053,13 @@ bool ExynosC2Component::doQueue() {
 
     setBlockPool();
 
-    if (mFilter.expired()) {
-        return false;
-    }
-
-    auto shFilter = mFilter.lock();
-
-    if (shFilter.get() == nullptr) {
-        /* obj is released */
-        ExynosLogT("[%s] obj is released", __FUNCTION__);
-        return false;
-    }
-
     std::shared_ptr<WorkQueueElement> element = nullptr;
 
     ExynosMutex<ExynosQueue<std::shared_ptr<WorkQueueElement>>>::LockObj workQ(mWorkQueue);
 
+    if (mPendingFlushCount > 0) {
+        return false;
+    }
     if (workQ->empty()) {
         ExynosLogT("[%s] mWorkQueue is empty", __FUNCTION__);
         return false;
@@ -1100,7 +1092,8 @@ bool ExynosC2Component::doQueue() {
             element->mC2Work->input.buffers.clear();
         }
 
-        if (!onQueue(element)) {
+        auto filter = mFilter.lock();
+        if (!filter || !onQueue(element)) {
             onWorkDone(element);
             // Preserve the existing empty, non-EOS work convention.
             if (element->mC2Work->result == C2_OK &&
@@ -1108,6 +1101,8 @@ bool ExynosC2Component::doQueue() {
                  (element->mC2Work->input.flags & C2FrameData::FLAG_END_OF_STREAM))) {
                 element->mC2Work->result = C2_CORRUPTED;
             }
+            ExynosLogV("[%s] c2work count: %d", __FUNCTION__, --mC2WorkCount);
+            workQ.unlock();
             std::shared_ptr<C2Component::Listener> listener = mCallbackListener;
 
             if (listener.get() != nullptr) {
@@ -1121,8 +1116,6 @@ bool ExynosC2Component::doQueue() {
 
                 listener->onWorkDone_nb(shared_from_this(), std::move(items));
             }
-
-            ExynosLogV("[%s] c2work count: %d", __FUNCTION__, --mC2WorkCount);
 
             return true;
         }
@@ -1299,6 +1292,9 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
     c2work->result = C2_OK;
     element->mC2Work.reset();
     element.reset();  /* free a WorkQueueElement */
+    ExynosLogV("[%s] c2work count: %d", __FUNCTION__, --mC2WorkCount);
+    // Client callbacks may synchronously queue or flush. Never hold this lock.
+    pendingWorkQ.unlock();
 
     /*
      * the list in filter work will have buffers
@@ -1394,8 +1390,6 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
 
     work.reset();  /* free a filter work */
 
-    ExynosLogV("[%s] c2work count: %d", __FUNCTION__, --mC2WorkCount);
-
     return true;
 }
 
@@ -1457,11 +1451,11 @@ bool ExynosC2Component::inputProcessTrigger(int workCount) {
         if (shThreadPool.get() == nullptr) {
             /* obj is released */
             ExynosLogT("[%s] obj is released", __FUNCTION__);
-            return C2_CORRUPTED;
+            return false;
         }
 
         /* send a task */
-        shThreadPool->toss(std::string("ExynosC2Component::doQueue"), std::move(func));
+        return shThreadPool->toss(std::string("ExynosC2Component::doQueue"), std::move(func));
     }
 
     return true;
