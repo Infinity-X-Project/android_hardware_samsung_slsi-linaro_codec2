@@ -395,7 +395,13 @@ void ExynosC2EncComponent::onUpdateC2Work(
     std::shared_ptr<C2Buffer> c2buffer = nullptr;
 
     if (outBuffer.get() != nullptr) {
-        c2buffer = *(ExynosBufferAllocator::exportC2Buffer(outBuffer));
+        auto exported = ExynosBufferAllocator::exportC2Buffer(outBuffer);
+        if (!exported || !*exported) {
+            ExynosLogE("[%s] exportC2Buffer() failed", __FUNCTION__);
+            c2work->result = C2_CORRUPTED;
+            return;
+        }
+        c2buffer = *exported;
 
         /* in case of CSD, update C2StreamInitDataInfo */
         if (outBuffer->mImageInfo.eFrameInfo & FrameInfo::CodecSpecificData) {
@@ -408,10 +414,16 @@ void ExynosC2EncComponent::onUpdateC2Work(
                     return;
                 }
 
-                C2ReadView      view    = c2buffer->data().linearBlocks().front().map().get();
+                auto blocks = c2buffer->data().linearBlocks();
+                if (blocks.empty()) {
+                    ExynosLogE("[%s] missing CSD linear block", __FUNCTION__);
+                    c2work->result = C2_CORRUPTED;
+                    return;
+                }
+                C2ReadView      view    = blocks.front().map().get();
                 const uint8_t  *pHeader = view.data();
 
-                if (pHeader == nullptr) {
+                if (pHeader == nullptr || view.capacity() < outBuffer->getDataLen()) {
                     ExynosLogE("[%s] addr about header buffer is invalid", __FUNCTION__);
                     c2work->result = C2_NO_MEMORY;
                     return;

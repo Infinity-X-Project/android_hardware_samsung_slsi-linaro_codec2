@@ -309,6 +309,10 @@ c2_status_t ExynosC2Component::flush_sm(
 
     /* TODO */
     (void)flushMode;
+    if (!flushedWork) {
+        return C2_BAD_VALUE;
+    }
+    const auto initialFlushedCount = flushedWork->size();
 
     ExynosMutex<ComponentState>::LockObj comp(mStateMutex);
 
@@ -346,13 +350,14 @@ c2_status_t ExynosC2Component::flush_sm(
 
     flushQueue(pendingWorkQ, flushedWork);
 
-    mC2WorkCount -= flushedWork->size();
+    mC2WorkCount -= flushedWork->size() - initialFlushedCount;
     ExynosLogV("[%s] finish >> c2work count: %d", __FUNCTION__, (int)mC2WorkCount);
 
     auto shThreadPool = mThreadPool;
 
     if (shThreadPool.get() == nullptr) {
         /* obj is released */
+        mPendingFlushCount--;
         ExynosLogT("[%s] obj is released", __FUNCTION__);
         return C2_CORRUPTED;
     }
@@ -1242,6 +1247,10 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
     }
 
     /* exynosbuffer to c2buffer */
+    if (work->buffers.empty() || !work->buffers.front()) {
+        ExynosLogE("[%s] missing input buffer", __FUNCTION__);
+        return false;
+    }
     std::shared_ptr<ExynosBuffer> inBuffer = work->buffers.front();
     auto optC2Buffer                       = ExynosBufferAllocator::exportC2Buffer(inBuffer);
     std::shared_ptr<uint64_t>     tag      = inBuffer->getMark();
@@ -1251,16 +1260,17 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
 
     if (tag.get() != nullptr) {
         /* c2buffer could be already returned, then uses the tag */
-        ExynosLogD("[%s] c2buffer: %p, exynos buffer: %p, tag: %llu", __FUNCTION__, inBuffer.get(), (*optC2Buffer).get(), (*tag));
+        ExynosLogD("[%s] c2buffer: %p, exynos buffer: %p, tag: %llu", __FUNCTION__, optC2Buffer ? optC2Buffer->get() : nullptr, inBuffer.get(), (*tag));
 
         condfunc = [tag](std::shared_ptr<WorkQueueElement> &e)->bool {
-                       return (e->mTag == (*tag))? true:false;
+                       return e && e->mC2Work && e->mTag == *tag;
                    };
-    } else if (optC2Buffer) {
+    } else if (optC2Buffer && *optC2Buffer) {
         ExynosLogD("[%s] c2buffer: %p, exynos buffer: %p", __FUNCTION__, inBuffer.get(), (*optC2Buffer).get());
 
         condfunc = [c2Buffer = (*optC2Buffer)](std::shared_ptr<WorkQueueElement> &e)->bool {
-                       return (e->mC2Work->input.buffers[0].get() == c2Buffer.get())? true:false;
+                       return e && e->mC2Work && !e->mC2Work->input.buffers.empty() &&
+                              e->mC2Work->input.buffers[0].get() == c2Buffer.get();
                    };
     } else {
         ExynosLogE("[%s] c2buffer is invalid. exynos buffer: %p", __FUNCTION__, inBuffer.get());
@@ -1303,15 +1313,28 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
             if ((outBuffer.get() != nullptr) &&
                 (!(outBuffer->getFlags() & ExynosBuffer::CONFIGONLY))) {
                 ExynosLogD("[%s] fd(%d), ptr(%p), index(%d)", __FUNCTION__,
-                            (outBuffer->handle())->data[0], outBuffer.get(), work->inputIndex);
+                            outBuffer->handle() && outBuffer->handle()->numFds > 0 ? outBuffer->handle()->data[0] : -1,
+                            outBuffer.get(), work->inputIndex);
             } else {
                 ExynosLogD("[%s] fd(-1), ptr(%p), index(%d)", __FUNCTION__, outBuffer.get(), work->inputIndex);
             }
 
             onUpdateC2Work(c2work, inBuffer, outBuffer);
 
+            if (c2work->result != C2_OK) {
+                if (outBuffer) {
+                    outBuffer->mParams.reset();
+                }
+                for (auto &worklet : c2work->worklets) {
+                    if (worklet) {
+                        worklet->output.buffers.clear();
+                    }
+                }
+                break;
+            }
+
             /* send cloned C2Work with an output buffer */
-            if (std::next(it, 1) != work->buffers.end()) {
+            if (std::next(it, 1) != work->buffers.end() && !c2work->worklets.empty()) {
                 auto worklet = c2work->worklets.begin();
 
                 if (!(*worklet)->output.buffers.empty()) {
@@ -1319,10 +1342,9 @@ bool ExynosC2Component::doFilterWorkDone(std::unique_ptr<ExynosFilter::FilterWor
                 }
             }
 
-            auto params = std::static_pointer_cast<ExynosFilterParams>(outBuffer->mParams);
-
-            outBuffer->mParams.reset();
-            params.reset();
+            if (outBuffer) {
+                outBuffer->mParams.reset();
+            }
         }
     } else {
         onUpdateC2Work(c2work, inBuffer);
@@ -1373,7 +1395,8 @@ std::shared_ptr<ExynosC2Component::WorkQueueElement> ExynosC2Component::findWork
     std::shared_ptr<WorkQueueElement> element = nullptr;
 
     auto condfunc = [c2buffer](std::shared_ptr<WorkQueueElement> &e)->bool {
-                        return (e->mC2Work->input.buffers[0].get() == c2buffer.get())? true:false;
+                        return e && e->mC2Work && !e->mC2Work->input.buffers.empty() &&
+                               e->mC2Work->input.buffers[0].get() == c2buffer.get();
                     };
 
     ExynosMutex<ExynosQueue<std::shared_ptr<WorkQueueElement>>>::LockObj pendingWorkQ(mPendingWorkQueue);

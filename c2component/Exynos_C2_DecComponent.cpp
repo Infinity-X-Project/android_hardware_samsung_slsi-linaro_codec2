@@ -469,7 +469,13 @@ void ExynosC2DecComponent::onUpdateC2Work(
 
     if ((outBuffer.get() != nullptr) &&
         (!(outBuffer->getFlags() & ExynosBuffer::CONFIGONLY))) {
-        c2buffer = *(ExynosBufferAllocator::exportC2Buffer(outBuffer));
+        auto exported = ExynosBufferAllocator::exportC2Buffer(outBuffer);
+        if (!exported || !*exported) {
+            ExynosLogE("[%s] exportC2Buffer() failed", __FUNCTION__);
+            c2work->result = C2_CORRUPTED;
+            return;
+        }
+        c2buffer = *exported;
     }
 
     uint32_t flags = 0;
