@@ -235,37 +235,39 @@ public:
             return true;
         }
 
-        mFlags |= MAPPED;  /* mark */
-
+        int cnt = 0;
+        unsigned int size[BASE_BUFFER_MAX_PLANES] = {};
         if (mDataType == LINEAR) {
-            auto addr = (void *)mmap(nullptr, mSize, PROT_READ | PROT_WRITE, MAP_SHARED, mHandle->data[0], 0);
-            if (addr == nullptr) {
-                /* mmap() is failed */
-                return false;
-            }
-
-            mAddressInfo.num        = 1;
-            mAddressInfo.plane[0]   = addr;
-            mAddressInfo.size[0]    = mSize;
-        } else {
-            int cnt = 0;
-            unsigned int size[BASE_BUFFER_MAX_PLANES] = { 0, };
-
+            cnt = 1;
+            size[0] = mSize;
+        } else if (mDataType == GRAPHIC) {
             ExynosUtils::GetYUVPlaneInfo(mWidth, mHeight, mFormat, cnt, size, mFlags);
-
-            mAddressInfo.num = cnt;
-
-            for (int i = 0; i < cnt; i++) {
-                auto addr = (void *)mmap(nullptr, size[i], PROT_READ | PROT_WRITE, MAP_SHARED, mHandle->data[i], 0);
-                if (addr == nullptr) {
-                    /* mmap() is failed */
-                    return false;
-                }
-
-                mAddressInfo.plane[i]   = addr;
-                mAddressInfo.size[i]    = size[i];
-            }
+        } else {
+            return false;
         }
+
+        if (cnt <= 0 || cnt > BASE_BUFFER_MAX_PLANES || cnt > mHandle->numFds)
+            return false;
+
+        BufferAddressInfo pending = {};
+        for (int i = 0; i < cnt; i++) {
+            if (size[i] == 0 || mHandle->data[i] < 0)
+                break;
+            auto addr = mmap(nullptr, size[i], PROT_READ | PROT_WRITE,
+                             MAP_SHARED, mHandle->data[i], 0);
+            if (addr == MAP_FAILED)
+                break;
+            pending.plane[i] = addr;
+            pending.size[i] = size[i];
+            pending.num++;
+        }
+        if (pending.num != cnt) {
+            for (int i = 0; i < pending.num; i++)
+                munmap(pending.plane[i], pending.size[i]);
+            return false;
+        }
+        mAddressInfo = pending;
+        mFlags |= MAPPED;
 
         memcpy(&info, &mAddressInfo, sizeof(info));
 
@@ -277,9 +279,7 @@ public:
 
         if (mFlags & MAPPED) {
             for (int i = 0; i < mAddressInfo.num; i++) {
-                if (mAddressInfo.plane[i] != nullptr) {
-                    munmap(mAddressInfo.plane[i], mAddressInfo.size[i]);
-                }
+                munmap(mAddressInfo.plane[i], mAddressInfo.size[i]);
             }
 
             memset(&mAddressInfo, 0, sizeof(mAddressInfo));
@@ -321,9 +321,13 @@ public:
         }
 
         if (buffer->type() == LINEAR) {
-            int size = buffer->getDataLen();
+            size_t size = buffer->getDataLen();
+            if (!size || buffer->handle()->numFds < 1 || buffer->handle()->data[0] < 0) {
+                fclose(hFile);
+                return;
+            }
             char *ptr = (char *)mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, buffer->handle()->data[0], 0);
-            if (ptr != nullptr) {
+            if (ptr != MAP_FAILED) {
                 fwrite(ptr, sizeof(char), size, hFile);
 
                 munmap(ptr, size);
@@ -334,9 +338,15 @@ public:
 
             ExynosUtils::GetYUVImageInfo(buffer->width(), buffer->height(), buffer->format(), cnt, size, buffer->getFlags());
 
+            if (cnt <= 0 || cnt > BASE_BUFFER_MAX_PLANES || cnt > buffer->handle()->numFds) {
+                fclose(hFile);
+                return;
+            }
             for (int i = 0; i < cnt; i++) {
+                if (!size[i] || buffer->handle()->data[i] < 0)
+                    continue;
                 char *addr = (char *)mmap(nullptr, size[i], PROT_READ | PROT_WRITE, MAP_SHARED, buffer->handle()->data[i], 0);
-                if (addr != nullptr) {
+                if (addr != MAP_FAILED) {
                     fwrite(addr, sizeof(char), size[i], hFile);
                     munmap(addr, size[i]);
                 }
