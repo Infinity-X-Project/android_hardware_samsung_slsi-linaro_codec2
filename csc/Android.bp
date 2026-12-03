@@ -50,6 +50,9 @@ cc_library_static {
     }) + select(soong_config_variable("openmax", "USE_FULL_ST2094_40"), {
         true: ["-DUSE_FULL_ST2094_40"],
         default: [],
+    }) + select(soong_config_variable("arm_gralloc", "panfrost_linear_buffers"), {
+        true: ["-DEXYNOS_PANFROST_LINEAR_CSC=1"],
+        default: [],
     }),
 
     header_libs: [

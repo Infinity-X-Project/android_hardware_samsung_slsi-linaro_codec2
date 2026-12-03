@@ -21,6 +21,16 @@
 #include "hardware/exynos/acryl.h"
 
 #include "ExynosCSC.h"
+#ifdef EXYNOS_PANFROST_LINEAR_CSC
+#include "LinearP010.h"
+#include <cerrno>
+#include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <hardware/gralloc.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define LOG_ON
 #include "ExynosLog.h"
@@ -268,11 +278,142 @@ static bool conv420SPto420SPM(
     return conv420SPXto420SPX_Common(input, output, false);
 }
 
+#ifdef EXYNOS_PANFROST_LINEAR_CSC
+// Use independent, pinned mappings for the P010 repack. The existing map()
+// cache is shared by callers; unmapping it here could invalidate another user.
+// The Codec2 owner must still serialize use of the input/output buffers and
+// satisfy external acquire-fence ownership before invoking CSC.
+class P010Mapping {
+public:
+    P010Mapping() = default;
+    P010Mapping(const P010Mapping &) = delete;
+    P010Mapping &operator=(const P010Mapping &) = delete;
+    ~P010Mapping() { finish(); }
+
+    bool prepare(const ExynosBufferInfo &info, bool write, size_t width, size_t height) {
+        using Meta = vendor::graphics::ExynosGraphicBufferMeta;
+        if (!info.obj || info.obj->type() != ExynosBuffer::GRAPHIC || !info.obj->handle()) return false;
+        auto h = info.obj->handle();
+        const auto fmt = info.stImageInfo.nFormat;
+        if (fmt != HAL_PIXEL_FORMAT_YCBCR_P010 && fmt != HAL_PIXEL_FORMAT_EXYNOS_YCbCr_P010_M) return false;
+        layout.count = fmt == HAL_PIXEL_FORMAT_YCBCR_P010 ? 1 : 2;
+        if (info.nPlane != static_cast<int>(layout.count) || h->numFds < info.nPlane ||
+            Meta::get_num_image_fds(h) != info.nPlane || Meta::get_format(h) != fmt ||
+            Meta::is_afbc(h) ||
+            (Meta::get_usage(h) & (uint64_t(GRALLOC_USAGE_PROTECTED) |
+                uint64_t(vendor::graphics::ExynosGraphicBufferUsage::SECURE_CAMERA_RESERVED)))) return false;
+        const int actualWidth = Meta::get_width(h), actualHeight = Meta::get_height(h);
+        if (actualWidth <= 0 || actualHeight <= 0 || width > static_cast<size_t>(actualWidth) ||
+            height > static_cast<size_t>(actualHeight)) return false;
+        const auto stride = Meta::get_stride(h);
+        const auto vstride = Meta::get_vstride(h);
+        if (!stride || stride != info.stImageInfo.nStride || Meta::get_cstride(h) != stride ||
+            !vstride || (vstride & 1) || uint64_t(stride) * 2 > SIZE_MAX) return false;
+        for (size_t i = 0; i < layout.count; ++i) {
+            const int fd = Meta::get_fd(h, static_cast<int>(i));
+            const int size = Meta::get_size(h, static_cast<int>(i));
+            if (fd < 0 || size <= 0 || info.nFD[i] != static_cast<unsigned long>(fd)) return false;
+            fds[i] = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (fds[i] < 0 || fstat(fds[i], &identity[i]) || !identity[i].st_ino ||
+                identity[i].st_size < size) return false;
+            layout.lengths[i] = static_cast<size_t>(size);
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            const auto off = Meta::get_plane_offset(h, static_cast<int>(i));
+            if (off < 0 || static_cast<uint64_t>(off) > SIZE_MAX ||
+                (layout.count == 2 && off != 0) || (i == 0 && off != 0)) return false;
+            layout.planes[i] = {static_cast<size_t>(off), static_cast<size_t>(stride) * 2,
+                                i == 0 ? vstride : vstride / 2, layout.count == 1 ? 0 : i};
+        }
+        access = write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ;
+        return exynos_csc::validateP010(layout, width, height) &&
+               (layout.count == 1 || !aliases(identity[0], identity[1]));
+    }
+
+    bool distinctFrom(const P010Mapping &other) const {
+        for (size_t i = 0; i < layout.count; ++i)
+            for (size_t j = 0; j < other.layout.count; ++j)
+                if (aliases(identity[i], other.identity[j])) return false;
+        return true;
+    }
+
+    bool begin() {
+        for (size_t i = 0; i < layout.count; ++i) {
+            void *addr = mmap(nullptr, layout.lengths[i],
+                              access == DMA_BUF_SYNC_WRITE ? PROT_WRITE : PROT_READ,
+                              MAP_SHARED, fds[i], 0);
+            if (addr == MAP_FAILED) return false;
+            if (!addr) { munmap(addr, layout.lengths[i]); return false; }
+            ptr[i] = static_cast<uint8_t *>(addr);
+            if (!sync(fds[i], access | DMA_BUF_SYNC_START)) return false;
+            started[i] = true;
+        }
+        return true;
+    }
+
+    bool finish() {
+        bool ok = true;
+        for (size_t i = 0; i < 2; ++i) {
+            if (started[i]) {
+                if (!sync(fds[i], access | DMA_BUF_SYNC_END)) ok = false;
+                started[i] = false;
+            }
+            if (ptr[i]) {
+                if (munmap(ptr[i], layout.lengths[i])) ok = false;
+                ptr[i] = nullptr;
+            }
+            if (fds[i] >= 0) { close(fds[i]); fds[i] = -1; }
+        }
+        return ok;
+    }
+
+    exynos_csc::P010Layout layout = {};
+    uint8_t *ptr[2] = {};
+private:
+    static bool aliases(const struct stat &a, const struct stat &b) {
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    }
+    static bool sync(int fd, uint64_t flags) {
+        struct dma_buf_sync request = {flags};
+        for (unsigned i = 0; i < 8; ++i) {
+            if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &request) == 0) return true;
+            if (errno != EINTR && errno != EAGAIN) break;
+        }
+        return false;
+    }
+    int fds[2] = {-1, -1};
+    struct stat identity[2] = {};
+    bool started[2] = {};
+    uint64_t access = 0;
+};
+
+static bool convP010XtoP010X(ExynosBufferInfo input, ExynosBufferInfo output) {
+    const auto &s = input.stImageInfo.stCropInfo;
+    const auto &d = output.stImageInfo.stCropInfo;
+    // Repacking is not cropping, rotation, scaling or protected conversion.
+    if (s.nLeft || s.nTop || d.nLeft || d.nTop || s.nWidth != d.nWidth ||
+        s.nHeight != d.nHeight || s.nWidth > input.stImageInfo.nWidth ||
+        s.nHeight > input.stImageInfo.nHeight || d.nWidth > output.stImageInfo.nWidth ||
+        d.nHeight > output.stImageInfo.nHeight) return false;
+    P010Mapping src, dst;
+    if (!src.prepare(input, false, s.nWidth, s.nHeight) ||
+        !dst.prepare(output, true, d.nWidth, d.nHeight) || !src.distinctFrom(dst) ||
+        !src.begin() || !dst.begin()) return false;
+    const uint8_t *in[2] = {src.ptr[0], src.ptr[1]};
+    const bool copied = exynos_csc::copyP010(src.layout, dst.layout, in, dst.ptr, s.nWidth, s.nHeight);
+    const bool dstDone = dst.finish();
+    const bool srcDone = src.finish();
+    return copied && dstDone && srcDone;
+}
+
+#else
 static bool convP010XtoP010X(
     ExynosBufferInfo input,
     ExynosBufferInfo output) {
     return conv420SPXto420SPX_Common(input, output, true);
 }
+
+#endif
 
 static bool conv420PMto420P(
     ExynosBufferInfo input,
