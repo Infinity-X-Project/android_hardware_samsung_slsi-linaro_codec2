@@ -1,14 +1,17 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 
 namespace exynos_csc {
+
 struct P010Plane {
     size_t offset, stride, rows, fd;
 };
+
 struct P010Layout {
     P010Plane planes[2];
     size_t lengths[2];
@@ -19,16 +22,19 @@ struct P010Layout {
 // describe 16-bit words, including interleaved U/V chroma words.
 static inline bool validateP010(const P010Layout &l, size_t width, size_t height) {
     if (!width || !height || (width & 1) || (height & 1) ||
-        width > SIZE_MAX / 2 || (l.count != 1 && l.count != 2)) return false;
+        width > SIZE_MAX / 2 || (l.count != 1 && l.count != 2))
+        return false;
     const size_t bytes = width * 2;
     size_t end[2] = {};
     for (size_t i = 0; i < 2; ++i) {
         const auto &p = l.planes[i];
         if (p.fd != (l.count == 1 ? 0 : i) || (p.offset & 1) || (p.stride & 1) ||
             p.stride < bytes || p.rows < (i == 0 ? height : height / 2) ||
-            p.rows > (SIZE_MAX - p.offset) / p.stride) return false;
+            p.rows > (SIZE_MAX - p.offset) / p.stride)
+            return false;
         end[i] = p.offset + p.rows * p.stride;
-        if (end[i] > l.lengths[p.fd]) return false;
+        if (end[i] > l.lengths[p.fd])
+            return false;
     }
     return l.count == 2 || end[0] <= l.planes[1].offset;
 }
@@ -38,9 +44,14 @@ static inline bool validateP010(const P010Layout &l, size_t width, size_t height
 static inline bool copyP010(const P010Layout &src, const P010Layout &dst,
                            const uint8_t *const (&in)[2], uint8_t *const (&out)[2],
                            size_t width, size_t height) {
-    if (!validateP010(src, width, height) || !validateP010(dst, width, height)) return false;
-    for (size_t i = 0; i < src.count; ++i) if (!in[i]) return false;
-    for (size_t i = 0; i < dst.count; ++i) if (!out[i]) return false;
+    if (!validateP010(src, width, height) || !validateP010(dst, width, height))
+        return false;
+    for (size_t i = 0; i < src.count; ++i)
+        if (!in[i])
+            return false;
+    for (size_t i = 0; i < dst.count; ++i)
+        if (!out[i])
+            return false;
     for (size_t i = 0; i < 2; ++i) {
         const auto &s = src.planes[i];
         const auto &d = dst.planes[i];
@@ -51,4 +62,5 @@ static inline bool copyP010(const P010Layout &src, const P010Layout &dst,
     }
     return true;
 }
-} // namespace exynos_csc
+
+}  // namespace exynos_csc
